@@ -1,0 +1,11 @@
+node_modules/
+.venv/
+__pycache__/
+*.pyc
+.coagent/
+history/
+edit-grants.json
+model.txt
+.env
+.env.*
+plugin/mcp_config.json

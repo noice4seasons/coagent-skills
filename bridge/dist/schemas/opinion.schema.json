@@ -1,0 +1,96 @@
+{
+  "title": "方法或疑难报错第二意见",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "verdict",
+    "executive_summary",
+    "checked_scope",
+    "unchecked_scope",
+    "findings",
+    "strengths"
+  ],
+  "properties": {
+    "verdict": {
+      "enum": [
+        "solid",
+        "revise_recommended",
+        "high_risk"
+      ],
+      "type": "string"
+    },
+    "executive_summary": {
+      "type": "string"
+    },
+    "checked_scope": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "unchecked_scope": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "severity",
+          "category",
+          "locations",
+          "issue",
+          "consequence",
+          "minimal_fix"
+        ],
+        "properties": {
+          "severity": {
+            "type": "string",
+            "enum": [
+              "blocker",
+              "suggestion",
+              "nitpick"
+            ]
+          },
+          "category": {
+            "type": "string",
+            "enum": [
+              "logic",
+              "data_integrity",
+              "methodology",
+              "edge_case",
+              "usability",
+              "over_engineering"
+            ]
+          },
+          "locations": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "minItems": 1
+          },
+          "issue": {
+            "type": "string"
+          },
+          "consequence": {
+            "type": "string"
+          },
+          "minimal_fix": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "strengths": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    }
+  }
+}

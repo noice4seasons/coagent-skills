@@ -1,0 +1,15 @@
+{
+  "mcpServers": {
+    "coagent-bridge": {
+      "command": "@NODE@",
+      "args": ["@BRIDGE_ENTRY@"],
+      "env": {
+        "COAGENT_ENABLE_BUILD": "1",
+        "COAGENT_ENABLE_EDIT": "1",
+        "COAGENT_AUDIT_ROOT": "@HISTORY@",
+        "COAGENT_PYTHON": "@PYTHON@"
+      },
+      "timeoutSeconds": 3600
+    }
+  }
+}

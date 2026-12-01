@@ -1,0 +1,7 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "coagent",
+  "displayName": "Coagent",
+  "version": "0.2.2",
+  "description": "为科研与开发任务提供可追溯的 Codex 只读审查、隔离脚本构建与受控工作区编辑，并将前置摘录与轻文案交给 Flash 子代理。"
+}
