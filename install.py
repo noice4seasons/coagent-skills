@@ -2,7 +2,6 @@
 import argparse
 import hashlib
 import json
-import msvcrt
 import os
 from pathlib import Path
 import shutil
@@ -18,8 +17,18 @@ RUNTIME = [
 ]
 for pattern in ("dist/*.js", "dist/table-check.py", "dist/schemas/*.json", "scripts/*.mjs", "tests/*.test.mjs"):
     RUNTIME.extend(p.relative_to(ROOT).as_posix() for p in sorted((ROOT / "bridge").glob(pattern)))
-PLUGIN = ["plugin.json", "agents/coagent-fast.md", "rules/AGENTS.md",
-          "skills/coagent-router/SKILL.md", "scripts/contact_sheet.py"]
+PLUGIN = ["plugin.json", "agents/coagent-fast.md", "agents/coagent-ops.md", "rules/AGENTS.md",
+          "skills/coagent-router/SKILL.md", "scripts/contact_sheet.py", "scripts/ops_table_check.py"]
+
+
+def render_plugin_file(name, data, *, runtime_name, python_exe, plugin_dir):
+    if name.endswith("SKILL.md"):
+        return data.replace(b"@COAGENT_RELEASE@", runtime_name.encode())
+    if name == "agents/coagent-ops.md":
+        checker = Path(plugin_dir) / "scripts/ops_table_check.py"
+        return data.replace(b"@COAGENT_PYTHON@", str(Path(python_exe).resolve()).encode()).replace(
+            b"@COAGENT_OPS_CHECKER@", str(checker.resolve()).encode())
+    return data
 
 
 def atomic_file(dest, data):
@@ -94,9 +103,8 @@ def install(args, home, plugin):
     updates = {}
     for name in PLUGIN:
         data = (ROOT / "plugin" / name).read_bytes()
-        if name.endswith("SKILL.md"):
-            data = data.replace(b"@COAGENT_RELEASE@", runtime.name.encode())
-        updates[plugin / name] = data
+        updates[plugin / name] = render_plugin_file(
+            name, data, runtime_name=runtime.name, python_exe=sys.executable, plugin_dir=plugin)
     updates[plugin / "mcp_config.json"] = (json.dumps(make_config(runtime, node, home),
         indent=2, ensure_ascii=False) + "\n").encode()
     model = home / "model.txt"
@@ -127,6 +135,8 @@ def install(args, home, plugin):
 
 
 if __name__ == "__main__":
+    import msvcrt
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", choices=["astra", "sol"], help="set the local model preference")
     args = parser.parse_args()

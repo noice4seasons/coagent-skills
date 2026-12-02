@@ -1,8 +1,15 @@
 # Coagent
 
-Coagent 是一套在 Windows 上连接 Google Antigravity 和本机 Codex CLI 的科研工作流。你在 Antigravity 里交代任务，Gemini 主控负责需求、文字和视觉验收，Flash 摘取写作所需的材料，Codex 通过本地 MCP Bridge 审查代码、构建脚本或修改已授权的项目。
+Coagent 0.3.0 在 Windows 上连接 Antigravity 与本机 Codex CLI。Neon 主控决定方案、数据结构和验收口径，按任务选用以下执行角色。
 
-举例来说，做一套科研汇报时，可以让 Flash 从实验记录里提取逐页文案所需的字段，让 Codex 根据原始表格生成图件，再由主控检查全稿拼图、关键区域的原分辨率裁片和异常页。做数据核对、修脚本或排错时，Codex 直接读原件。
+| 角色 | 交付 |
+| --- | --- |
+| Neon 主控 | 拆解需求、处理文字与局部微调、确定视觉风格并验收成稿 |
+| `coagent-fast`（Flash） | 只读摘录指定材料，返回带路径和行号的精简文本 |
+| `coagent-ops`（Hydrogen / Flash） | 按明确规则整理表格、做描述性统计或目录盘点，只生成新文件并附校验回执 |
+| Codex | 通过 Bridge 完成仓库开发、复杂排错、正式科研绘图和需要隔离或回滚的修改 |
+
+独立只读审查按需触发。用户明确要求、方法分歧影响核心结论、高风险架构变更或关键验收与排错受阻时，主控可调用下列审查工具。
 
 ## 在另一台 Windows 电脑安装
 
@@ -82,11 +89,13 @@ $grant = Join-Path $runtime 'grant-edit.mjs'
 
 表格支持 UTF-8 CSV、TSV 和 XLSX。首行为表头，多工作表文件需要指明工作表。编号集合允许合法重复和重排；各编号的重复次数可能变化。测试退出码检查使用 `{"kind":"node_test","file":"tests/quality.test.mjs"}`。独立检查失败会阻止产物发布或项目写回，回执中可找到具体错误。
 
+轻量快车道由安装器注入 Python 与 `scripts/ops_table_check.py` 的绝对路径。除行数和编号集合外，该校验器还支持 `id_multiset` 核对每个编号的出现次数。仅退出码 0 且 JSON 中 `passed` 为 `true` 表示通过。
+
 ## 本机文件
 
 | 位置 | 内容 |
 | --- | --- |
-| `%USERPROFILE%\.gemini\config\plugins\coagent` | Antigravity 规则、技能、Flash 子代理和本机 MCP 配置 |
+| `%USERPROFILE%\.gemini\config\plugins\coagent` | Antigravity 规则、技能、coagent-fast、coagent-ops、scripts/ops_table_check.py 和本机 MCP 配置 |
 | `%LOCALAPPDATA%\Coagent\<版本>-<摘要>` | 已安装的 Bridge、授权管理和模型切换脚本 |
 | `%LOCALAPPDATA%\Coagent\history` | 任务、回执、快照及回滚清单 |
 | `%LOCALAPPDATA%\Coagent\model.txt`、`edit-grants.json` | 本机模型偏好和项目编辑授权 |

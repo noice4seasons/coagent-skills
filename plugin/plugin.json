@@ -2,6 +2,6 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "coagent",
   "displayName": "Coagent",
-  "version": "0.2.2",
-  "description": "为科研与开发任务提供可追溯的 Codex 只读审查、隔离脚本构建与受控工作区编辑，并将前置摘录与轻文案交给 Flash 子代理。"
+  "version": "0.3.0",
+  "description": "Neon 主控调度 Flash 只读摘录与 coagent-ops 轻量执行快车道，通过 Codex Bridge 完成隔离工程修改与独立审查。"
 }
