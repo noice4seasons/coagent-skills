@@ -5,7 +5,10 @@ import { stdin, stdout } from 'node:process';
 const choices = new Map([['1', 'gpt-6.2-astra'], ['2', 'gpt-6.2-sol']]);
 try {
     let choice = process.argv[2];
-    if (!choice) {
+    if (choice === '--status') {
+        console.log(selectedModel());
+        choice = '';
+    } else if (!choice) {
         try { console.log('Coagent 当前默认模型：' + selectedModel()); }
         catch (error) { console.error(error.message); }
         const menu = createInterface({ input: stdin, output: stdout });

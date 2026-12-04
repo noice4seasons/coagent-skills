@@ -9,7 +9,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const base = await realpath(tmpdir());
-const root = await mkdtemp(path.join(base, 'coagent-v022-test-'));
+const root = await mkdtemp(path.join(base, 'coagent-workspace-test-'));
 const originalAudit = process.env.COAGENT_AUDIT_ROOT;
 const originalGrants = process.env.COAGENT_EDIT_GRANTS_PATH;
 process.env.COAGENT_AUDIT_ROOT = path.join(root, 'audit');
@@ -20,7 +20,7 @@ after(async () => {
     if (originalGrants === undefined) delete process.env.COAGENT_EDIT_GRANTS_PATH;
     else process.env.COAGENT_EDIT_GRANTS_PATH = originalGrants;
     assert.equal(path.dirname(await realpath(root)), base);
-    assert.ok(path.basename(root).startsWith('coagent-v022-test-'));
+    assert.ok(path.basename(root).startsWith('coagent-workspace-test-'));
     await rm(root, { recursive: true, maxRetries: 3, retryDelay: 100 });
 });
 const { addGrant, authorizeEditRequest, matchesScope, grantsPath, loadGrants, revokeGrant } = await import('../dist/edit-grants.js');
@@ -504,4 +504,162 @@ test('命令行未传 scope 时提示用法且不创建授权', async () => {
     await assert.rejects(exec(process.execPath, [cli, 'add', '--workspace', f.workspace], options),
         err => err.code === 1 && err.stderr.includes('--scope'));
     assert.equal(await readFile(f.grantsFile, 'utf8'), before);
+});
+
+test('editWorkspace 将目录清理限制在本次写授权内', async () => {
+    const f = await fixture(['docs/**', 'narrow/file'], ['delete']);
+    for (const dir of ['docs/sub', 'narrow']) {
+        await mkdir(f.file(dir), { recursive: true });
+        await writeFile(f.file(dir + '/file'), dir);
+    }
+    const result = await f.submit(async stage => {
+        await unlink(path.join(stage, 'docs/sub/file'));
+        await unlink(path.join(stage, 'narrow/file'));
+    });
+    await missing(f.file('docs/sub'));
+    assert.deepEqual(await readdir(f.file('narrow')), []);
+    await rollbackFromManifest(result.rollback_manifest_path);
+    assert.equal(await readFile(f.file('docs/sub/file'), 'utf8'), 'docs/sub');
+});
+
+async function snapshotFixture() {
+    const dir = await mkdtemp(path.join(root, 'snapshot-'));
+    const workspace = path.join(dir, 'workspace');
+    await mkdir(workspace);
+    const options = { workspace, manifestPath: path.join(dir, 'manifest.json'), backupDir: path.join(dir, 'saved'), runId: 'snapshot' };
+    return { dir, options, file: rel => path.join(workspace, rel), progress: options.manifestPath + '.progress.ndjson' };
+}
+
+test('216 项混合写回与回滚逐项核对字节、顺序和清单字段', async () => {
+    const { dir, options, file, progress } = await snapshotFixture();
+    const changes = [];
+    for (let i = 0; i < 216; i++) {
+        const op = ['create', 'modify', 'delete'][i % 3], relPath = 'file-' + i;
+        const old = 'before-' + i, now = 'after-' + i, tempFile = path.join(dir, 'stage-' + i);
+        if (op !== 'create') await writeFile(file(relPath), old);
+        if (op !== 'delete') await writeFile(tempFile, now);
+        changes.push({ op, relPath, tempFile, expectedBeforeSha256: op === 'create' ? null : sha256Buffer(old),
+            expectedAfterSha256: op === 'delete' ? null : sha256Buffer(now) });
+    }
+    const applied = await createSnapshotAndApply({ ...options, changes });
+    const m = await json(options.manifestPath);
+    assert.deepEqual(m, JSON.parse(JSON.stringify(applied)));
+    assert.equal(m.version, 1);
+    assert.equal(m.status, 'applied');
+    assert.equal(m.run_id, options.runId);
+    assert.equal(m.workspace, await realpath(options.workspace));
+    assert.equal(m.backupDir, options.backupDir);
+    assert.equal(typeof m.git.is_git, 'boolean');
+    assert.deepEqual(m.created_dirs, []);
+    assert.equal(m.entries.length, changes.length);
+    for (const [i, c] of changes.entries()) {
+        const e = m.entries[i];
+        assert.equal(e.relPath, c.relPath);
+        assert.equal(e.op, c.op);
+        assert.equal(e.beforeSha256, c.expectedBeforeSha256);
+        assert.equal(e.intendedSha256, c.expectedAfterSha256);
+        assert.equal(e.afterSha256, c.expectedAfterSha256);
+        assert.equal(e.applying, false);
+        assert.equal(e.applied, true);
+        assert.equal(e.backup, c.op === 'create' ? null : i + '.bin');
+        if (e.backup) assert.equal(await readFile(path.join(m.backupDir, e.backup), 'utf8'), 'before-' + i);
+        if (c.op === 'delete') await missing(file(c.relPath));
+        else assert.equal(await readFile(file(c.relPath), 'utf8'), 'after-' + i);
+    }
+    await missing(progress);
+    const restored = await rollbackFromManifest(options.manifestPath);
+    assert.equal(restored.rolled_back, changes.length);
+    assert.equal(restored.status, 'rolled_back');
+    const final = await json(options.manifestPath);
+    assert.equal(final.status, restored.status);
+    assert.ok(final.entries.every(e => e.rollback_status === 'rolled_back'));
+    for (const [i, c] of changes.entries()) {
+        if (c.op === 'create') await missing(file(c.relPath));
+        else assert.equal(await readFile(file(c.relPath), 'utf8'), 'before-' + i);
+    }
+    await missing(progress);
+});
+
+test('回放已写回和写回中记录，忽略截断尾行，恢复中再次中断仍可续办', async () => {
+    const { dir, options, file, progress } = await snapshotFixture();
+    const tempFile = path.join(dir, 'stage');
+    await writeFile(tempFile, 'new');
+    const changes = ['a', 'b', 'c'].map(relPath => ({ op: 'modify', relPath, tempFile }));
+    for (const { relPath } of changes) await writeFile(file(relPath), 'old');
+    const m = await createSnapshotAndApply({ ...options, changes });
+    m.status = 'prepared';
+    for (const e of m.entries) {
+        e.applied = false;
+        delete e.applying;
+        delete e.afterSha256;
+    }
+    await writeFile(options.manifestPath, JSON.stringify(m));
+    await writeFile(progress, '{"phase":"apply","i":0,"s":"applying"}\n{"phase":"apply","i":0,"s":"applied"}\n' +
+        '{"phase":"apply","i":1,"s":"applying"}\n{"phase":"apply","i":2,"s":"applying"}\n{"phase":"apply","i":2,');
+    await writeFile(file('c'), 'old'); // Intent logged before publishing the target.
+    const backup = path.join(options.backupDir, '0.bin');
+    await writeFile(backup, 'corrupt');
+    await assert.rejects(rollbackFromManifest(options.manifestPath), /备份哈希/);
+    assert.equal((await json(options.manifestPath)).status, 'prepared');
+    assert.equal(await readFile(file('b'), 'utf8'), 'old');
+    const records = (await readFile(progress, 'utf8')).trimEnd().split('\n').map(line => JSON.parse(line));
+    assert.ok(records.some(r => r.phase === 'restore' && r.i === 1 && r.s === 'rolled_back'));
+    await writeFile(file('b'), 'user edit after restore');
+    await writeFile(backup, 'old');
+    assert.equal((await rollbackFromManifest(options.manifestPath)).rolled_back, 3);
+    assert.equal(await readFile(file('a'), 'utf8'), 'old');
+    assert.equal(await readFile(file('b'), 'utf8'), 'user edit after restore');
+    await missing(progress);
+});
+
+test('旧版 v1 无日志时根据 applying 意图恢复并保留冲突', async () => {
+    const { dir, options, file, progress } = await snapshotFixture();
+    const tempFile = path.join(dir, 'stage');
+    await writeFile(tempFile, 'new');
+    await writeFile(file('a'), 'old');
+    const m = await createSnapshotAndApply({ ...options, changes: [
+        { op: 'modify', relPath: 'a', tempFile }, { op: 'create', relPath: 'b', tempFile }] });
+    m.status = 'prepared';
+    Object.assign(m.entries[0], { applying: true, applied: false });
+    delete m.entries[0].afterSha256;
+    await writeFile(options.manifestPath, JSON.stringify(m));
+    await missing(progress);
+    await writeFile(file('b'), 'user edit');
+    const restored = await rollbackFromManifest(options.manifestPath);
+    assert.equal(restored.rolled_back, 1);
+    assert.deepEqual(restored.conflicts, ['b']);
+    assert.equal(await readFile(file('a'), 'utf8'), 'old');
+    assert.equal(await readFile(file('b'), 'utf8'), 'user edit');
+    await missing(progress);
+});
+
+test('跨目录移动后清理空目录、遵守授权边界并在回滚时重建', async () => {
+    const { dir, options, file, progress } = await snapshotFixture();
+    const sources = ['docs/sub/deep/move', 'docs/sub/deep/second', 'docs/nonempty/delete', 'single/delete'];
+    for (const rel of sources) {
+        await mkdir(path.dirname(file(rel)), { recursive: true });
+        await writeFile(file(rel), rel);
+    }
+    await writeFile(file('docs/nonempty/keep'), 'keep');
+    const tempFile = path.join(dir, 'stage');
+    await writeFile(tempFile, sources[0]);
+    const changes = sources.map(relPath => ({ relPath, op: 'delete' }));
+    changes.push({ relPath: 'new/dest', op: 'create', tempFile });
+    await createSnapshotAndApply({ ...options, changes, writeScope: ['docs/', 'single/delete', 'new/dest'] });
+    await missing(file('docs/sub'));
+    assert.deepEqual(await readdir(file('docs/nonempty')), ['keep']);
+    assert.deepEqual(await readdir(file('single')), []);
+    assert.equal(await readFile(file('new/dest'), 'utf8'), sources[0]);
+    assert.equal((await rollbackFromManifest(options.manifestPath)).rolled_back, changes.length);
+    for (const rel of sources) assert.equal(await readFile(file(rel), 'utf8'), rel);
+    await missing(file('new'));
+    await missing(progress);
+
+    const empty = await snapshotFixture();
+    await mkdir(empty.file('only'));
+    await writeFile(empty.file('only/file'), 'data');
+    await createSnapshotAndApply({ ...empty.options, changes: [{ relPath: 'only/file', op: 'delete' }], writeScope: ['**'] });
+    assert.deepEqual(await readdir(empty.options.workspace), []);
+    await rollbackFromManifest(empty.options.manifestPath);
+    assert.equal(await readFile(empty.file('only/file'), 'utf8'), 'data');
 });

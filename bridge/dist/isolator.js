@@ -1,9 +1,8 @@
 import { constants, createReadStream } from 'node:fs';
 import { copyFile, link, lstat, mkdir, mkdtemp, open, realpath, rm, rmdir, unlink } from 'node:fs/promises';
 import { pipeline } from 'node:stream/promises';
-import { sha256File } from './snapshot-rollback.js';
+import { copyAndHash } from './file-io.js';
 import path from 'node:path';
-import { tmpdir } from 'node:os';
 const limit = 200 * 1024 * 1024;
 const absent = (error) => error.code === 'ENOENT';
 function inside(root, file) {
@@ -20,10 +19,13 @@ export function relativeName(value) {
 export function names(values) {
     const result = values.map(relativeName);
     const keys = result.map(s => s.toLowerCase());
-    if (new Set(keys).size !== result.length)
+    const all = new Set(keys);
+    if (all.size !== result.length)
         throw new Error('文件清单含重复路径');
-    if (keys.some(name => keys.some(other => other.startsWith(name + path.sep))))
-        throw new Error('文件与目录名冲突');
+    for (const name of keys) {
+        for (let i = name.indexOf(path.sep); i !== -1; i = name.indexOf(path.sep, i + 1))
+            if (all.has(name.slice(0, i))) throw new Error('文件与目录名冲突');
+    }
     return result;
 }
 // Walk existing components, including junctions, before following a child path.
@@ -44,16 +46,12 @@ async function plainPath(file, missingAllowed = false) {
         }
     }
 }
-export async function allocateStage(workspace, output) {
-    const base = await realpath(tmpdir());
-    if (inside(workspace, base) || inside(output, base))
-        throw new Error('系统临时区位于原始或输出目录内，请选择独立的科研工作目录');
-    return mkdtemp(path.join(base, 'coagent-build-'));
-}
-export async function copyInputs(workspace, stage, files, largeApproved) {
+export async function copyInputs(workspace, stage, files, largeApproved, signal, {hashInputs,sourceHashes} = {}) {
+    let total = 0;
     await mkdir(path.join(stage, 'input'));
     await mkdir(path.join(stage, 'output'));
     for (const name of names(files)) {
+        signal?.throwIfAborted();
         const original = path.join(workspace, name);
         await plainPath(original);
         const info = await lstat(original);
@@ -63,10 +61,21 @@ export async function copyInputs(workspace, stage, files, largeApproved) {
             throw new Error('单文件超过 200 MiB，需用户确认：' + name);
         const dest = path.join(stage, 'input', name);
         await mkdir(path.dirname(dest), { recursive: true });
-        await copyFile(original, dest, constants.COPYFILE_EXCL);
-        if (!largeApproved && (await lstat(dest)).size > limit)
+        let size;
+        if (hashInputs?.has(name)) {
+            // Bind a native check to the exact bytes copied, without re-reading its stage input.
+            const copied = await copyAndHash(original, dest, {maxBytes:largeApproved ? Infinity : limit,mode:info.mode & 0o777,signal});
+            size = copied.bytes;
+            sourceHashes.set(name,copied.hash);
+        } else {
+            await copyFile(original, dest, constants.COPYFILE_EXCL);
+            size = (await lstat(dest)).size;
+        }
+        total += size;
+        if (!largeApproved && size > limit)
             throw new Error('复制过程中输入超过 200 MiB：' + name);
     }
+    return total;
 }
 export async function checkDestinations(dir, files) {
     await plainPath(dir, true);
@@ -84,7 +93,7 @@ export async function checkDestinations(dir, files) {
         throw new Error('目标已存在，整批停止发布：' + dest);
     }
 }
-export async function publish(stage, dir, approved, createLink = link, verifiedHashes) {
+export async function publish(stage, dir, approved, createLink = link, verifiedHashes, signal, { removeBuffer = rm, warnings } = {}) {
     const files = names(approved);
     const src = path.join(stage, 'output');
     await checkDestinations(dir, files);
@@ -101,14 +110,18 @@ export async function publish(stage, dir, approved, createLink = link, verifiedH
     const buffer = await mkdtemp(path.join(dir, '.coagent-publish-'));
     const published = [];
     const createdDirs = new Set();
+    let committed = false;
     try {
         for (const [i, name] of files.entries()) {
             const snapshot = path.join(buffer, String(i));
-            await copyFile(path.join(src, name), snapshot, constants.COPYFILE_EXCL);
-            if (verifiedHashes?.has(name) && await sha256File(snapshot) !== verifiedHashes.get(name))
-                throw new Error('产物在独立核验后发生变化：' + name);
+            const from = path.join(src,name);
+            if (verifiedHashes?.has(name)) {
+                const { hash } = await copyAndHash(from, snapshot, {mode:(await lstat(from)).mode & 0o777,signal});
+                if (hash !== verifiedHashes.get(name)) throw new Error('产物在独立核验后发生变化：' + name);
+            } else await copyFile(from, snapshot, constants.COPYFILE_EXCL);
         }
         for (const [i, name] of files.entries()) {
+            signal?.throwIfAborted();
             const dest = path.join(dir, name);
             const parent = path.dirname(dest);
             await plainPath(parent, true);
@@ -140,6 +153,7 @@ export async function publish(stage, dir, approved, createLink = link, verifiedH
                 }
             }
         }
+        committed = true;
         return published.map(item => item.dest);
     }
     catch (err) {
@@ -163,6 +177,12 @@ export async function publish(stage, dir, approved, createLink = link, verifiedH
         throw err;
     }
     finally {
-        await rm(buffer, { recursive: true, force: true });
+        try { await removeBuffer(buffer, { recursive: true, force: true }); }
+        catch (err) {
+            const warning = { code: 'publish_buffer_cleanup_failed', path: buffer, message: err.message };
+            if (committed && warnings) warnings.push(warning);
+            else console.warn('Coagent publish buffer cleanup:', buffer, err.message);
+            // Final names already exist on success. On failure preserve the original commit/rollback error.
+        }
     }
 }

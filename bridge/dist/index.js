@@ -9,12 +9,16 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { argsFor, execute, RunError } from './codex-runner.js';
 import { locateCodex } from './codex-locator.js';
-import { newRun, rememberThread, runSecondReview, saveJson } from './audit-log.js';
+import { auditRoot, finishRun, newRun, rememberThread, runSecondReview, saveJson, timed } from './audit-log.js';
 import { compactReview, promptFor, tasks } from './prompts.js';
 import { build } from './build.js';
-import { editWorkspace } from './edit.js';
+import { editWorkspace, previewEditScope } from './edit.js';
 import { nativeCheckList } from './native-checks.js';
-const server = new McpServer({ name: 'coagent-bridge', version: '0.2.2' });
+import { checkPrerequisites } from './check-preflight.js';
+import { moveFiles } from './move.js';
+import { standaloneChecks, verifyFiles } from './verify-files.js';
+import { startStorageMaintenance } from './storage.js';
+const server = new McpServer({ name: 'coagent-bridge', version: JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version });
 const shutdown = new AbortController();
 const schema = {
     workspace: z.string().min(1).describe('科研工作目录的绝对路径'),
@@ -60,7 +64,10 @@ for (const kind of Object.keys(tasks)) {
             const args = argsFor({ workspace, model, effort: input.effort, schema: schemaPath, output: run.response_path, thread });
             await saveJson(path.join(run.folder, 'invocation.json'), { exe, args });
             stage = '执行只读审查';
-            const runCodex = () => execute(exe, args, workspace, promptFor(kind, input.request, files), AbortSignal.any([extra.signal, shutdown.signal]));
+            run.metrics.prepare_ms = Math.round(performance.now() - run.started);
+            run.metrics.input_files = files.length;
+            const runCodex = () => timed(run, 'cli_ms', () => execute(exe, args, workspace, promptFor(kind, input.request, files),
+                AbortSignal.any([extra.signal, shutdown.signal]), { metrics: run.metrics, model, effort: input.effort }));
             const thread_id = thread ? await runSecondReview(thread, workspace, run.run_id, runCodex) : await runCodex();
             stage = '校验原始输出';
             let response;
@@ -81,15 +88,17 @@ for (const kind of Object.keys(tasks)) {
             return { content: [{ type: 'text', text: JSON.stringify({ ...result, ...compactReview(response) }) }] };
         }
         catch (e) {
+            run.metrics.prepare_ms ??= Math.round(performance.now() - run.started);
             const result = { code: e instanceof RunError ? e.code : 'bridge_error', stage,
                 message: e instanceof Error ? e.message : String(e), run_id: run.run_id, audit_dir: run.folder,
                 response_path: run.response_path };
             await saveJson(path.join(run.folder, 'error.json'), result);
             return { isError: true, content: [{ type: 'text', text: JSON.stringify(result) }] };
-        }
+        } finally { await finishRun(run); }
     });
 }
 const checkLists = {
+    check_prerequisites: checkPrerequisites.describe('在启动模型前检查必做项所需的副本内文件或 Node 包；cwd 相对于输入根目录'),
     native_checks: nativeCheckList,
     required_checks: z.array(z.string().min(1)).optional(),
     deferred_local_checks: z.array(z.string().min(1)).optional()
@@ -105,16 +114,45 @@ if (process.env.COAGENT_ENABLE_BUILD === '1') {
     }, (input, extra) => build(input, AbortSignal.any([extra.signal, shutdown.signal])));
 }
 if (process.env.COAGENT_ENABLE_EDIT === '1' || process.env.COAGENT_ENABLE_BUILD === '1') {
+    const scopeFields = {
+        read_scope: z.array(z.string().min(1)).default([]),
+        write_scope: z.array(z.string().min(1)).min(1),
+        stage_files: z.array(z.string().min(1)).optional().describe('可选的现有输入相对路径清单；用于只暂存本次所需文件。省略时沿用声明的完整范围'),
+        allowed_operations: z.array(z.enum(['modify', 'create', 'delete', 'move', 'run_checks'])).min(1),
+        allowed_check_commands: z.array(z.string().min(1)).optional(),
+        allow_network: z.boolean().default(false),
+        max_file_bytes: z.number().int().positive().optional()
+    };
+    server.registerTool('coagent_preview_edit_scope', {
+        description: '目录范围不清楚时，按现有编辑授权统计本轮暂存文件数、逻辑字节和路径样例。只读文件元数据，无复制、无模型。正常窄范围编辑无需另行预览。',
+        inputSchema: z.strictObject({workspace:schema.workspace, user_approved:z.literal(true), ...scopeFields, native_checks:nativeCheckList})
+    }, async (input, extra) => {
+        try { return {content:[{type:'text',text:JSON.stringify(await previewEditScope(input, AbortSignal.any([extra.signal,shutdown.signal])))}]}; }
+        catch(e) { return {isError:true,content:[{type:'text',text:JSON.stringify({code:e.code ?? 'preview_failed',message:e.message})}]}; }
+    });
+    server.registerTool('coagent_verify_files', {
+        description: '在本机一次核对已存在的表格行数、编号集合或重复次数，也可在只读沙箱复跑已授权 Node 测试。无模型，不改项目文件。',
+        inputSchema: z.strictObject({workspace:schema.workspace,user_approved:z.literal(true),checks:standaloneChecks})
+    }, async (input, extra) => {
+        try {
+            const result = await verifyFiles(input, AbortSignal.any([extra.signal,shutdown.signal]));
+            return {...(result.failed_checks && {isError:true}),content:[{type:'text',text:JSON.stringify(result)}]};
+        } catch(e) { return {isError:true,content:[{type:'text',text:JSON.stringify({code:e.code ?? 'verify_failed',message:e.message,audit_dir:e.audit_dir})}]}; }
+    });
+    server.registerTool('coagent_move_files', {
+        description: '按已确认的源目标映射在同一卷移动普通文件；须有 move 授权。目标不能已存在。直接本机执行，无模型与暂存副本。',
+        inputSchema: z.strictObject({
+            workspace: schema.workspace, user_approved: z.literal(true), write_scope: z.array(z.string().min(1)).min(1),
+            moves: z.array(z.strictObject({from:z.string().min(1),to:z.string().min(1)})).min(1)
+        })
+    }, async (input, extra) => {
+        try { return {content:[{type:'text',text:JSON.stringify(await moveFiles(input, AbortSignal.any([extra.signal, shutdown.signal])))}]}; }
+        catch (e) { return {isError:true,content:[{type:'text',text:JSON.stringify({code:e.code ?? 'move_failed',message:e.message,audit_dir:e.audit_dir})}]}; }
+    });
     const { files, ...common } = schema;
     server.registerTool('gpt_edit_workspace', {
         description: '在授权范围的临时副本内编辑，校验实际差异与检查结果后备份并写回。使用同一幂等键查询已有任务。',
-        inputSchema: z.strictObject({ ...common, ...checkLists,
-            read_scope: z.array(z.string().min(1)).default([]),
-            write_scope: z.array(z.string().min(1)).min(1),
-            allowed_operations: z.array(z.enum(['modify', 'create', 'delete', 'move', 'run_checks'])).min(1),
-            allowed_check_commands: z.array(z.string().min(1)).optional(),
-            allow_network: z.boolean().default(false),
-            max_file_bytes: z.number().int().positive().optional(),
+        inputSchema: z.strictObject({ ...common, ...checkLists, ...scopeFields,
             thread_id: z.string().uuid().optional(),
             idempotency_key: z.string().min(1).optional()
         })
@@ -131,3 +169,4 @@ if (process.env.COAGENT_ENABLE_EDIT === '1' || process.env.COAGENT_ENABLE_BUILD 
 process.stdin.once('end', () => shutdown.abort());
 process.once('SIGTERM', () => { shutdown.abort(); void server.close(); });
 await server.connect(new StdioServerTransport());
+if (process.env.COAGENT_CACHE_ROOT) startStorageMaintenance({auditDir: auditRoot});

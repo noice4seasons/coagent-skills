@@ -1,14 +1,16 @@
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { spawnSync } from 'node:child_process';
+import { readFileSync } from 'node:fs';
 import { locateCodex } from './dist/codex-locator.js';
 
 const config = JSON.parse(process.argv[2]);
-const client = new Client({name:'coagent-install-check',version:'0.2.2'});
+const client = new Client({name:'coagent-install-check',version:JSON.parse(readFileSync(new URL('./package.json', import.meta.url),'utf8')).version});
 try {
   await client.connect(new StdioClientTransport(config));
   const names = (await client.listTools()).tools.map(t => t.name);
-  const required = ['gpt_review_plan','gpt_audit_work','gpt_second_opinion','gpt_build_script','gpt_edit_workspace'];
+  const required = ['gpt_review_plan','gpt_audit_work','gpt_second_opinion','gpt_build_script','gpt_edit_workspace',
+    'coagent_move_files','coagent_preview_edit_scope','coagent_verify_files'];
   const missing = required.filter(name => !names.includes(name));
   if (missing.length) throw new Error('Bridge 缺少工具：' + missing.join(', '));
   console.log('Bridge 自检通过：' + names.join(', '));

@@ -49,17 +49,31 @@ async function killTree(pid) {
         process.kill(-pid, 'SIGKILL');
     }
 }
-export function execute(exe, args, cwd, prompt, signal, limits = executionLimits) {
+export async function execute(exe, args, cwd, prompt, signal, limits = executionLimits) {
+    if (!process.env.COAGENT_CACHE_ROOT) return executeChild(exe, args, cwd, prompt, signal, limits);
+    signal.throwIfAborted();
+    const { beginStage, finishStage } = await import('./storage.js');
+    const lease = await beginStage('scratch', [cwd]);
+    try { return await executeChild(exe, args, cwd, prompt, signal, limits, lease.path); }
+    finally { await finishStage(lease).catch(e => console.error('Coagent scratch cleanup:', e.message)); }
+}
+function executeChild(exe, args, cwd, prompt, signal, limits, scratch) {
     if (signal.aborted)
         throw new RunError('cancelled', '启动前已取消', true);
     // The standalone CLI uses its native sandbox helpers. Desktop IPC and
     // registered-Core flags refer to the parent app session, not this child.
-    const env = { ...process.env, PYTHONIOENCODING: 'utf-8' };
+    const env = { ...process.env, PYTHONIOENCODING: 'utf-8',
+        ...(scratch && { TEMP:scratch, TMP:scratch, TMPDIR:scratch }) };
     for (const key of Object.keys(env)) {
         if (/^CODEX_/i.test(key) && key.toUpperCase() !== 'CODEX_HOME')
             delete env[key];
     }
     const child = spawn(exe, args, { cwd, env, shell: false, windowsHide: true, detached: process.platform !== 'win32' });
+    const { metrics, model, effort, idleMs = executionLimits.idleMs, maxMs = executionLimits.maxMs } = limits;
+    if (metrics) child.once('spawn', () => {
+        if (model !== undefined) metrics.codex_model = model;
+        if (effort !== undefined) metrics.codex_effort = effort;
+    });
     let thread, eventError = '', stderr = '', stage = '启动 Codex';
     let completed = false;
     child.stderr.setEncoding('utf8').on('data', chunk => { stderr = (stderr + chunk).slice(-12000); });
@@ -84,8 +98,8 @@ export function execute(exe, args, cwd, prompt, signal, limits = executionLimits
             stop('timeout', reason + '。已运行 ' + secondsSince(started) + ' 秒，距上次进展 '
                 + secondsSince(lastProgress) + ' 秒。最后事件：' + lastEvent);
         };
-        const maxTimer = setTimeout(() => expire('达到单次执行总时限'), limits.maxMs);
-        const idleTimer = setTimeout(() => expire('等待 Codex 进展超时'), limits.idleMs);
+        const maxTimer = setTimeout(() => expire('达到单次执行总时限'), maxMs);
+        const idleTimer = setTimeout(() => expire('等待 Codex 进展超时'), idleMs);
         const lines = createInterface({ input: child.stdout });
         lines.on('line', line => {
             let event;
@@ -101,7 +115,19 @@ export function execute(exe, args, cwd, prompt, signal, limits = executionLimits
                 thread = event.thread_id;
                 stage = '执行 Codex 任务';
             }
-            if (event.type === 'turn.completed') completed = true;
+            if (event.type === 'turn.completed') {
+                completed = true;
+                // One CLI invocation submits one turn, including resume. Copy the CLI counters
+                // as reported. cached_input_tokens is already included in input_tokens.
+                if (metrics && event.usage) {
+                    const usage = {};
+                    for (const key of ['input_tokens', 'cached_input_tokens', 'output_tokens']) {
+                        const value = event.usage[key];
+                        if (Number.isSafeInteger(value) && value >= 0) usage[key] = value;
+                    }
+                    if (Object.keys(usage).length) metrics.codex_usage = usage;
+                }
+            }
             if (event.type === 'turn.failed' || event.type === 'error') eventError = JSON.stringify(event);
         });
         const abort = () => stop('cancelled', stage + '已取消');

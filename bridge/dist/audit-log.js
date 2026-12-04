@@ -11,7 +11,17 @@ export async function newRun() {
     const run_id = randomUUID();
     const folder = path.join(auditRoot, 'runs', run_id);
     await mkdir(folder, { recursive: true });
-    return { run_id, folder, response_path: path.join(folder, 'response.json') };
+    return { run_id, folder, response_path: path.join(folder, 'response.json'), metrics: {}, started: performance.now() };
+}
+export async function timed(run, key, fn) {
+    const start = performance.now();
+    try { return await fn(); }
+    finally { run.metrics[key] = Math.round(performance.now() - start); }
+}
+export async function finishRun(run) {
+    run.metrics.total_ms = Math.round(performance.now() - run.started);
+    // A diagnostics failure must not turn a successful publication into a retry.
+    await saveJson(path.join(run.folder, 'metrics.json'), run.metrics).catch(e => console.error('Coagent metrics:', e.message));
 }
 export async function rememberThread(id, workspace, run_id) {
     if (!uuid.test(id))

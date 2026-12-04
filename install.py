@@ -9,19 +9,24 @@ import subprocess
 import sys
 import tempfile
 from datetime import datetime, timezone
+from coagent_migration import migrate_history
+from coagent_node import select_node, npm_command
+from coagent_release_cleanup import mark_owned, clean_installer_cache
 
 ROOT = Path(__file__).resolve().parent
 RUNTIME = [
     "grant-edit.mjs", "switch-model.mjs", "bridge/check-install.mjs",
     "bridge/package.json", "bridge/package-lock.json",
 ]
-for pattern in ("dist/*.js", "dist/table-check.py", "dist/schemas/*.json", "scripts/*.mjs", "tests/*.test.mjs"):
+for pattern in ("dist/*.js", "dist/*.py", "dist/schemas/*.json", "scripts/*.mjs"):
     RUNTIME.extend(p.relative_to(ROOT).as_posix() for p in sorted((ROOT / "bridge").glob(pattern)))
 PLUGIN = ["plugin.json", "agents/coagent-fast.md", "agents/coagent-ops.md", "rules/AGENTS.md",
           "skills/coagent-router/SKILL.md", "scripts/contact_sheet.py", "scripts/ops_table_check.py"]
 
 
 def render_plugin_file(name, data, *, runtime_name, python_exe, plugin_dir):
+    if name == "scripts/ops_table_check.py":
+        return (ROOT / "bridge/dist/table-check.py").read_bytes()
     if name.endswith("SKILL.md"):
         return data.replace(b"@COAGENT_RELEASE@", runtime_name.encode())
     if name == "agents/coagent-ops.md":
@@ -44,12 +49,16 @@ def atomic_file(dest, data):
         temporary.unlink(missing_ok=True)
 
 
-def make_config(runtime, node, home):
+def make_config(runtime, node, home, cache):
     config = json.loads((ROOT / "plugin/mcp_config.template.json").read_text(encoding="utf-8"))
     bridge = config["mcpServers"]["coagent-bridge"]
     bridge["command"] = node
     bridge["args"] = [str(runtime / "bridge/dist/index.js")]
-    bridge["env"].update(COAGENT_AUDIT_ROOT=str(home / "history"), COAGENT_PYTHON=sys.executable)
+    bridge["env"].update(COAGENT_CACHE_ROOT=str(cache), COAGENT_AUDIT_ROOT=str(cache / "history"),
+                         COAGENT_STAGE_ROOT=str(cache / "stage"), COAGENT_BACKUP_ROOT=str(cache / "backups"),
+                         COAGENT_EDIT_GRANTS_PATH=str(home / "edit-grants.json"), COAGENT_MODEL_PATH=str(home / "model.txt"),
+                         TEMP=str(cache / "tmp"), TMP=str(cache / "tmp"), TMPDIR=str(cache / "tmp"),
+                         COAGENT_PYTHON=sys.executable)
     codex = os.getenv("COAGENT_CODEX_PATH")
     if codex:
         file = Path(codex)
@@ -59,58 +68,92 @@ def make_config(runtime, node, home):
     return config
 
 
-def check(runtime, node, home):
-    config = make_config(runtime, node, home)["mcpServers"]["coagent-bridge"]
+def check(runtime, node, home, cache):
+    config = make_config(runtime, node, home, cache)["mcpServers"]["coagent-bridge"]
     subprocess.run([node, str(runtime / "bridge/check-install.mjs"), json.dumps(config)], check=True)
 
 
 def install(args, home, plugin):
-    node = shutil.which("node.exe")
-    if not node or int(subprocess.check_output([node, "-p", "process.versions.node.split('.')[0]"], text=True)) < 22:
-        raise ValueError("Install Node.js 22+ including npm, then reopen the terminal")
+    if plugin.exists() and any(plugin.iterdir()):
+        manifest = plugin / "plugin.json"
+        if not manifest.exists() or json.loads(manifest.read_text(encoding="utf-8-sig")).get("name") != "coagent":
+            raise ValueError(f"An unrelated directory already occupies {plugin}")
+    previous = {}
+    config_file = plugin / "mcp_config.json"
+    if config_file.is_file():
+        previous = json.loads(config_file.read_text(encoding="utf-8-sig")).get("mcpServers", {}).get("coagent-bridge", {})
+    choice = getattr(args, "cache_dir", None) or os.getenv("COAGENT_CACHE_ROOT") or previous.get("env", {}).get("COAGENT_CACHE_ROOT")
+    if not choice and not Path("D:/").is_dir():
+        raise ValueError("Choose an existing data drive with --cache-dir X:/CoagentCache")
+    cache = Path(choice or "D:/CoagentCache")
+    if not cache.is_absolute() or cache == Path(cache.anchor):
+        raise ValueError("--cache-dir must be an absolute, dedicated directory below a drive root")
+    cache = cache.resolve()
+    if cache.is_relative_to(ROOT) or ROOT.is_relative_to(cache) or home.is_relative_to(cache) or cache.is_relative_to(home):
+        raise ValueError("Use a cache outside the checkout and local state directory")
+    oldcache = previous.get("env", {}).get("COAGENT_CACHE_ROOT")
+    if oldcache and Path(oldcache).resolve() != cache:
+        raise ValueError("The current cache already contains live rollback data. Migrate it before changing --cache-dir")
+    for sub in ("releases", "stage", "backups", "tmp"):
+        (cache / sub).mkdir(parents=True, exist_ok=True)
+    node = select_node(home, cache, previous.get("command"))
     subprocess.run([sys.executable, "-I", "-c", "import openpyxl; from PIL import Image"], check=True)
     version = json.loads((ROOT / "plugin/plugin.json").read_text(encoding="utf-8"))["version"]
     digest = hashlib.sha256()
     for name in RUNTIME:
         digest.update(name.encode() + b"\0" + hashlib.sha256((ROOT / name).read_bytes()).digest())
-    runtime = home / (version + "-" + digest.hexdigest()[:12])
-    (home / "history").mkdir(exist_ok=True)
+    runtime = cache / "releases" / (version + "-" + digest.hexdigest()[:12])
     if not runtime.exists():
-        with tempfile.TemporaryDirectory(dir=home, prefix=".install-") as tmp:
+        with tempfile.TemporaryDirectory(dir=runtime.parent, prefix=".install-") as tmp:
             stage = Path(tmp) / "runtime"
             for name in RUNTIME:
                 dest = stage / name
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(ROOT / name, dest)
-            npm_cli = os.getenv("npm_execpath") or str(Path(node).parent / "node_modules/npm/bin/npm-cli.js")
-            if Path(npm_cli).is_file() and Path(npm_cli).suffix in {".js", ".cjs"}:
-                npm = [node, str(Path(npm_cli).resolve())]
+            # No download is needed when the active managed runtime has the same lock.
+            prior = previous.get("args", [])
+            source = Path(prior[0]).resolve().parents[1] if prior and Path(prior[0]).is_file() else None
+            def dependency_lock(f):
+                lock = json.loads(f.read_text(encoding="utf-8"))
+                lock.pop("version", None)
+                lock.get("packages", {}).get("", {}).pop("version", None)
+                return lock
+            if (source and (source.is_relative_to(home) or source.is_relative_to(cache / "releases")) and
+                (source / "node_modules/.package-lock.json").is_file() and (source / "package-lock.json").is_file() and
+                dependency_lock(source / "package-lock.json") == dependency_lock(stage / "bridge/package-lock.json")):
+                shutil.copytree(source / "node_modules", stage / "bridge/node_modules", symlinks=True)
             else:
-                cmd = shutil.which("npm.cmd")
-                if not cmd:
-                    raise ValueError("npm is missing. Install the standard Node.js distribution with npm.")
-                npm = [cmd]
-            subprocess.run(npm + ["ci", "--omit=dev", "--ignore-scripts", "--no-fund", "--no-audit"],
-                           cwd=stage / "bridge", check=True)
-            check(stage, node, home)
+                npm = npm_command(node)
+                env = {**os.environ, "TEMP": str(cache / "tmp"), "TMP": str(cache / "tmp"),
+                       "PATH": str(Path(node).parent) + os.pathsep + os.environ.get("PATH", ""),
+                       "npm_config_cache": str(Path(tmp) / "npm-cache")}
+                subprocess.run(npm + ["ci", "--omit=dev", "--ignore-scripts", "--no-fund", "--no-audit"],
+                               cwd=stage / "bridge", env=env, check=True)
+            check(stage, node, home, cache)
             os.rename(stage, runtime)
-    check(runtime, node, home)
+            mark_owned(runtime, "release")
+    else:
+        check(runtime, node, home, cache)
+    migrate_history(home / "history", cache / "history")
 
-    if plugin.exists() and any(plugin.iterdir()):
-        manifest = plugin / "plugin.json"
-        if not manifest.exists() or json.loads(manifest.read_text(encoding="utf-8-sig")).get("name") != "coagent":
-            raise ValueError(f"An unrelated directory already occupies {plugin}")
     updates = {}
     for name in PLUGIN:
         data = (ROOT / "plugin" / name).read_bytes()
         updates[plugin / name] = render_plugin_file(
             name, data, runtime_name=runtime.name, python_exe=sys.executable, plugin_dir=plugin)
-    updates[plugin / "mcp_config.json"] = (json.dumps(make_config(runtime, node, home),
+    config = make_config(runtime, node, home, cache)
+    retain = getattr(args, "retention_days", None)
+    if retain is None:
+        retain = int(previous.get("env", {}).get("COAGENT_RETENTION_DAYS", "30"))
+    if retain < 1:
+        raise ValueError("--retention-days must be a positive number of days")
+    config["mcpServers"]["coagent-bridge"]["env"]["COAGENT_RETENTION_DAYS"] = str(retain)
+    updates[plugin / "mcp_config.json"] = (json.dumps(config,
         indent=2, ensure_ascii=False) + "\n").encode()
     model = home / "model.txt"
     if args.model or not model.exists():
         updates[model] = ("gpt-6.2-" + (args.model or "astra") + "\n").encode()
-    backup = home / "plugin-backups" / datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+    backup = cache / "plugin-backups" / datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
     written = []
     try:
         for dest, data in updates.items():
@@ -129,9 +172,14 @@ def install(args, home, plugin):
             else:
                 atomic_file(dest, old)
         raise
-    print(f"Coagent {version} ready.\nRuntime: {runtime}\nPlugin: {plugin}\nHistory: {home / 'history'}")
+    print(f"Coagent {version} ready.\nRuntime: {runtime}\nPlugin: {plugin}\nCache: {cache}\nHistory: {cache / 'history'}")
     if backup.exists():
+        mark_owned(backup, "plugin-backup")
         print(f"Previous managed files: {backup}")
+    prior = previous.get("args", [])
+    prev_release = Path(prior[0]).resolve().parents[2] if prior and Path(prior[0]).is_file() else None
+    for removed in clean_installer_cache(cache, runtime, prev_release):
+        print(f"Removed expired install cache: {removed}")
 
 
 if __name__ == "__main__":
@@ -139,6 +187,8 @@ if __name__ == "__main__":
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", choices=["astra", "sol"], help="set the local model preference")
+    parser.add_argument("--cache-dir", type=Path, help="dedicated cache folder; Windows default D:/CoagentCache")
+    parser.add_argument("--retention-days", type=int, help="days to retain eligible rollback backups (default 30)")
     args = parser.parse_args()
     home = Path(os.environ["LOCALAPPDATA"]).resolve() / "Coagent"
     plugin = Path(os.environ["USERPROFILE"]).resolve() / ".gemini/config/plugins/coagent"

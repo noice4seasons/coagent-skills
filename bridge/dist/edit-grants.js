@@ -6,7 +6,8 @@ import { RunError } from './codex-runner.js';
 
 export const operations = ['modify', 'create', 'delete', 'move', 'run_checks'];
 export const grantsPath = () => path.resolve(process.env.COAGENT_EDIT_GRANTS_PATH ||
-    fileURLToPath(new URL('../../../edit-grants.json', import.meta.url)));
+    (process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, 'Coagent', 'edit-grants.json') :
+    fileURLToPath(new URL('../../../edit-grants.json', import.meta.url))));
 export const inTree = (root, target) => {
     const rel = path.relative(root, target);
     return !path.isAbsolute(rel) && rel !== '..' && !rel.startsWith('..' + path.sep);
@@ -182,8 +183,10 @@ async function update(file, action) {
 export async function addGrant(entry, file = grantsPath()) {
     validateEntry(entry);
     await assertPlainPath(entry.workspace);
-    if (!(await lstat(entry.workspace)).isDirectory()) throw new Error('workspace 需要是目录');
-    return update(file, data => { data.grants.push(entry); return entry; });
+    const workspace = await realpath(entry.workspace);
+    if (!(await lstat(workspace)).isDirectory()) throw new Error('workspace 需要是目录');
+    const grant = { ...entry, workspace };
+    return update(file, data => { data.grants.push(grant); return grant; });
 }
 export async function revokeGrant(id, file = grantsPath()) {
     return update(file, data => {
@@ -212,9 +215,23 @@ export async function authorizeEditRequest(req, options = {}) {
         readScope.forEach(p => checkRelative(p, true));
         const { grants } = await loadGrants(options.grantsFile ?? options.file);
         for (const g of grants) {
-            if (!inTree(g.workspace, workspace)) continue;
-            await assertPlainPath(g.workspace);
-            const prefix = slash(path.relative(g.workspace, workspace));
+            let root = g.workspace;
+            if (!inTree(root, workspace)) {
+                // Older registrations may have persisted Windows 8.3 components.
+                // Resolve the stored directory itself, never approximate its long name.
+                if (process.platform !== 'win32' || !slash(root).split('/').some(p => /~\d+(?:\.|$)/.test(p))) continue;
+                try {
+                    await assertPlainPath(root);
+                    root = await realpath(root);
+                } catch (err) {
+                    // A missing or redirected legacy grant cannot authorize this request.
+                    if (err.code === 'ENOENT' || err.code === 'ENOTDIR' || err.code === 'scope_violation') continue;
+                    throw err;
+                }
+                if (!inTree(root, workspace)) continue;
+            }
+            await assertPlainPath(root);
+            const prefix = slash(path.relative(root, workspace));
             if (prefix) checkRelative(prefix);
             const maxBytes = g.max_file_bytes ?? 200 * 1024 * 1024;
             if (!covers(req.write_scope.map(p => prefix ? prefix + '/' + p : p), g.write_scope) ||

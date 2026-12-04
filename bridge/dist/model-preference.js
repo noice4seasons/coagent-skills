@@ -1,8 +1,10 @@
 import { readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
+import path from 'node:path';
 
-const settingsPath = fileURLToPath(new URL('../../../model.txt', import.meta.url));
+const settingsPath = process.env.COAGENT_MODEL_PATH || (process.env.LOCALAPPDATA ?
+    path.join(process.env.LOCALAPPDATA, 'Coagent', 'model.txt') : fileURLToPath(new URL('../../../model.txt', import.meta.url)));
 const choices = ['gpt-6.2-astra', 'gpt-6.2-sol'];
 
 function validate(model) {

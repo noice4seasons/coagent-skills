@@ -14,29 +14,32 @@ import { RunError } from './codex-runner.js';
 const exec = promisify(execFile);
 const name = z.string().trim().min(1);
 const table = { source: name, output: name, source_sheet: name.optional(), output_sheet: name.optional() };
-export const nativeCheckList = z.array(z.discriminatedUnion('kind', [
+export const checkSpec = z.discriminatedUnion('kind', [
     z.strictObject({ kind: z.literal('row_count'), ...table }),
     z.strictObject({ kind: z.literal('id_set'), ...table, source_column: name, output_column: name.optional() }),
+    z.strictObject({ kind: z.literal('id_multiset'), ...table, source_column: name, output_column: name.optional() }),
     z.strictObject({ kind: z.literal('node_test'), file: name })
-])).optional().describe('Bridge 独立验收。表格比较原始输入与最终产物；node_test 在隔离副本中复跑指定已有 Node 测试。路径相对输入或产物根目录。');
+]);
+export const nativeCheckList = z.array(checkSpec).optional().describe('Bridge 独立验收。表格比较原始输入与最终产物；node_test 在隔离副本中复跑指定已有 Node 测试。路径相对输入或产物根目录。');
 
 const worker = fileURLToPath(new URL('./table-check.py', import.meta.url));
 async function regular(file, limit, singleLink = false) {
     await assertPlainPath(file);
-    const info = await lstat(file);
-    if (!info.isFile() || (singleLink && info.nlink !== 1) || info.size > limit)
+    const info = await lstat(file,{bigint:true});
+    if (!info.isFile() || (singleLink && info.nlink !== 1n) || info.size > limit)
         throw new Error('检查文件类型或大小不符合范围：' + path.basename(file));
+    return info;
 }
 
-export async function prepareChecks(specs, { stage, build = false, hasInput, hasOutput, grant }) {
+export async function prepareChecks(specs, { stage, build = false, hasInput, hasOutput, grant, sourceHashes }) {
     const plan = [];
+    const baselines = new Map();
     for (const spec of nativeCheckList.parse(specs) ?? []) {
         const test = spec.kind === 'node_test';
         const source = relativeName(test ? spec.file : spec.source);
         if (!hasInput(source)) throw new Error('独立检查需要已声明的输入：' + source);
         const file = path.join(stage, build ? 'input' : '', source);
         const limit = grant?.max_file_bytes ?? Infinity;
-        await regular(file, limit);
         if (test) {
             if (!/\.(?:cjs|mjs|js)$/i.test(source)) throw new Error('node_test 需要已有 JavaScript 测试文件');
             const cmd = 'node --test ' + source.split(path.sep).join('/');
@@ -48,7 +51,14 @@ export async function prepareChecks(specs, { stage, build = false, hasInput, has
             if (!hasOutput(output)) throw new Error('独立检查产物超出写入清单：' + output);
             if (![source, output].every(p => /\.(?:csv|tsv|xlsx)$/i.test(p))) throw new Error('表格检查需要 CSV、TSV 或 XLSX');
         }
-        plan.push({ spec, source, baseline: await sha256File(file), limit });
+        if (!baselines.has(source)) {
+            await regular(file, limit);
+            const key = source.split(path.sep).join('/');
+            const existing = sourceHashes instanceof Map ? (sourceHashes.get(key) ?? sourceHashes.get(source)) :
+                (sourceHashes?.[key] ?? sourceHashes?.[source]);
+            baselines.set(source, typeof existing === 'string' ? existing : await sha256File(file));
+        }
+        plan.push({ spec, source, baseline: baselines.get(source), limit });
     }
     return plan;
 }
@@ -73,46 +83,82 @@ async function nodeTest(stage, file, signal) {
     }
 }
 
-export async function verifyChecks(plan, { stage, workspace, run, signal, build = false }) {
+export async function verifyChecks(plan, { stage, workspace, run, signal, build = false, liveFiles = false, authorizeTest }) {
     if (!plan.length) return {};
-    const evidence = [];
+    if (liveFiles && (build || stage !== workspace)) throw new Error('独立本地复核需要同一工作目录');
+    const evidence = new Array(plan.length);
+    const observed = new Map();
     const hashes = new Map();
-    for (const { spec, source, baseline, limit } of plan) {
+    const groups = new Map();
+    for (const [index, item] of plan.entries()) {
+        const { spec, source } = item;
+        const key = spec.kind === 'node_test' ? index : JSON.stringify([source, relativeName(spec.output)]);
+        if (!groups.has(key)) groups.set(key, []);
+        groups.get(key).push({ ...item, index });
+    }
+    for (const group of groups.values()) {
+        const { spec, source, baseline, limit } = group[0];
         signal.throwIfAborted();
-        let result;
+        let results;
         try {
             if (spec.kind === 'node_test') {
                 const file = path.join(stage, build ? 'input' : '', source);
-                await regular(file, limit, true);
-                if (await sha256File(file) !== baseline) throw new Error('已有测试文件在本轮被改写，请提供原始测试');
-                result = await nodeTest(stage, path.relative(stage, file), signal);
+                const fileLimit = liveFiles ? await authorizeTest(source) : limit;
+                const before = await regular(file, fileLimit, true);
+                const testHash = await sha256File(file, {signal,maxBytes:fileLimit});
+                if (!liveFiles && testHash !== baseline) throw new Error('已有测试文件在本轮被改写，请提供原始测试');
+                const executed = await nodeTest(stage, path.relative(stage, file), signal);
+                if (liveFiles) {
+                    const after = await regular(file,fileLimit,true);
+                    if (['dev','ino','size','mtimeNs','ctimeNs'].some(key=>before[key] !== after[key]))
+                        throw new Error('执行期间测试文件发生变化，请在保存完成后重新核对');
+                }
+                results = [{ ...executed, test_sha256_before:testHash }];
             } else {
                 const src = path.join(workspace, source);
                 const outName = relativeName(spec.output);
                 const out = path.join(stage, build ? 'output' : '', outName);
                 await regular(src, limit);
-                await regular(out, limit, true);
+                await regular(out, limit, !liveFiles);
                 const python = process.env.COAGENT_PYTHON;
                 if (!python || !path.isAbsolute(python)) throw new Error('请将 COAGENT_PYTHON 指向本机 Python 绝对路径');
-                const { stdout } = await exec(python, ['-I', '-X', 'utf8', worker, src, out, JSON.stringify(spec)],
-                    { signal, windowsHide: true, timeout: 120000, maxBuffer: 1024 * 1024 });
-                result = JSON.parse(stdout);
-                if (result.source_sha256 !== baseline) throw new Error('原始输入已变更，需基于新版本重新核验');
-                if (hashes.has(outName) && hashes.get(outName) !== result.output_sha256) throw new Error('核验期间产物发生变更');
-                hashes.set(outName, result.output_sha256);
+                const invocation = exec(python, ['-I', '-X', 'utf8', worker, src, out, '-'],
+                    { signal, windowsHide: true, timeout: 120000, maxBuffer: group.length * 1024 * 1024 });
+                // The child can exit before reading stdin. execFile reports its actual error.
+                invocation.child.stdin.on('error', () => {});
+                invocation.child.stdin.end(JSON.stringify(group.map(x => x.spec)));
+                results = JSON.parse((await invocation).stdout);
+                if (!Array.isArray(results) || results.length !== group.length) throw new Error('表格检查回执数量不匹配');
+                for (const result of results) {
+                    if (result.error) continue;
+                    if (!liveFiles && result.source_sha256 !== baseline) throw new Error('原始输入已变更，需基于新版本重新核验');
+                    if (liveFiles) {
+                        for (const [file, digest] of [[src,result.source_sha256],[out,result.output_sha256]]) {
+                            const key = process.platform === 'win32' ? file.toLowerCase() : file;
+                            if (!/^[a-f0-9]{64}$/.test(digest ?? '') || (observed.has(key) && observed.get(key) !== digest))
+                                throw new Error('本批核查间文件版本发生变化：' + file);
+                            observed.set(key,digest);
+                        }
+                    }
+                    if (hashes.has(outName) && hashes.get(outName) !== result.output_sha256) throw new Error('核验期间产物发生变更');
+                    hashes.set(outName, result.output_sha256);
+                }
             }
         } catch (err) {
-            result = { passed: false, error: String(err.stderr || err.message).trim().slice(-1200) };
+            signal.throwIfAborted();
+            results = group.map(() => ({ passed: false, error: String(err.stderr || err.message).trim().slice(-1200) }));
         }
-        evidence.push({ ...spec, ...result });
+        group.forEach(({ spec: check, index }, i) => { evidence[index] = { ...check, ...results[i] }; });
     }
     const evidencePath = path.join(run.folder, 'native-checks.json');
     await saveJson(evidencePath, evidence);
+    if (liveFiles) return { evidencePath, evidence };
     const bad = evidence.find(item => !item.passed);
     if (bad) {
         const detail = bad.error ?? (bad.kind === 'node_test' ? '退出码 ' + bad.exit_code + ' ' + bad.output_tail :
             '输入 ' + bad.input_rows + ' 行，输出 ' + bad.output_rows + ' 行' +
-            (bad.kind === 'id_set' ? '，缺失 ' + JSON.stringify(bad.missing) + '，新增 ' + JSON.stringify(bad.added) : ''));
+            (bad.kind === 'id_set' ? '，缺失 ' + JSON.stringify(bad.missing) + '，新增 ' + JSON.stringify(bad.added) :
+                bad.kind === 'id_multiset' ? '，次数不一致的编号数 ' + bad.count_mismatch_count : ''));
         throw new RunError('native_check_failed', bad.kind + '：' + detail + '。完整回执：' + evidencePath);
     }
     return { evidencePath, hashes };
