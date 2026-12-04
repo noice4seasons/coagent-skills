@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 from datetime import datetime, timezone
+from contextlib import contextmanager
 from coagent_migration import migrate_history
 from coagent_node import select_node, npm_command
 from coagent_release_cleanup import mark_owned, clean_installer_cache
@@ -47,6 +48,18 @@ def atomic_file(dest, data):
         os.replace(temporary, dest)
     finally:
         temporary.unlink(missing_ok=True)
+
+
+@contextmanager
+def install_stage(parent):
+    """Give child tools ordinary paths, and let Python remove long npm cache names on Windows."""
+    parent = Path(parent).resolve()
+    cleanup_parent = str(parent)
+    if os.name == "nt" and not cleanup_parent.startswith("\\\\?\\"):
+        cleanup_parent = ("\\\\?\\UNC\\" + cleanup_parent[2:] if cleanup_parent.startswith("\\\\")
+                          else "\\\\?\\" + cleanup_parent)
+    with tempfile.TemporaryDirectory(dir=cleanup_parent, prefix=".install-") as tmp:
+        yield parent / Path(tmp).name
 
 
 def make_config(runtime, node, home, cache):
@@ -104,7 +117,7 @@ def install(args, home, plugin):
         digest.update(name.encode() + b"\0" + hashlib.sha256((ROOT / name).read_bytes()).digest())
     runtime = cache / "releases" / (version + "-" + digest.hexdigest()[:12])
     if not runtime.exists():
-        with tempfile.TemporaryDirectory(dir=runtime.parent, prefix=".install-") as tmp:
+        with install_stage(runtime.parent) as tmp:
             stage = Path(tmp) / "runtime"
             for name in RUNTIME:
                 dest = stage / name
